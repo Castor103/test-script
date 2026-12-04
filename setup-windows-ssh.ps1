@@ -470,6 +470,63 @@ function Set-PrivateNetworkProfile {
 ############################################
 # 8. Verify and summarize
 ############################################
+function Test-PortFilterAllowsSsh($Port) {
+    if ($null -eq $Port) { return $false }
+    $proto = "$($Port.Protocol)"
+    if (($proto -ne "Any") -and ($proto -ne "TCP") -and ($proto -ne "6")) { return $false }
+    foreach ($p in @($Port.LocalPort)) {
+        if (($p -eq "Any") -or ($p -eq "22")) { return $true }
+        if (($p -match '^(\d+)-(\d+)$') -and ([int]$Matches[1] -le 22) -and ([int]$Matches[2] -ge 22)) { return $true }
+    }
+    return $false
+}
+
+function Test-AddressListHasIp($List, [string[]]$Addresses) {
+    foreach ($entry in @($List)) {
+        foreach ($ip in @($Addresses)) {
+            if (("$entry" -eq $ip) -or ("$entry" -eq "$ip/32") -or ("$entry" -eq "$ip/255.255.255.255")) { return $true }
+        }
+    }
+    return $false
+}
+
+# VPN clients open their tunnel with an inbound allow rule scoped to it, so SSH can still
+# come in over that interface even when its network category is Public. The scope is either
+# the interface (New-NetFirewallRule -InterfaceAlias) or the tunnel address (NetBird runs
+# 'netsh advfirewall firewall add rule name=Netbird dir=in action=allow profile=any localip=<wt0 IP>').
+# Returns the display name of such a rule, or $null. Read-only; never fails the run.
+function Find-InterfaceAllowRule([string]$Alias, [string[]]$Addresses) {
+    try {
+        $candidates = @(Get-NetFirewallInterfaceFilter -All -ErrorAction SilentlyContinue |
+            Where-Object { @($_.InterfaceAlias) -contains $Alias } |
+            ForEach-Object { Get-NetFirewallRule -AssociatedNetFirewallInterfaceFilter $_ -ErrorAction SilentlyContinue })
+        if (@($Addresses).Count -gt 0) {
+            $candidates += @(Get-NetFirewallAddressFilter -All -ErrorAction SilentlyContinue |
+                Where-Object { Test-AddressListHasIp $_.LocalAddress $Addresses } |
+                ForEach-Object { Get-NetFirewallRule -AssociatedNetFirewallAddressFilter $_ -ErrorAction SilentlyContinue })
+        }
+        foreach ($rule in $candidates) {
+            if (($null -eq $rule) -or ($rule.Name -eq $SshFirewallRuleName)) { continue }
+            if (($rule.Enabled -ne "True") -or ($rule.Direction -ne "Inbound") -or ($rule.Action -ne "Allow")) { continue }
+            if (-not ((Get-ProfileMask $rule.Profile) -band $ProfilePublicBit)) { continue }
+            # Not narrowed to another interface or another local address
+            $ifFilter = Get-NetFirewallInterfaceFilter -AssociatedNetFirewallRule $rule -ErrorAction SilentlyContinue
+            if ($ifFilter -and (@($ifFilter.InterfaceAlias) -notcontains "Any") -and (@($ifFilter.InterfaceAlias) -notcontains $Alias)) { continue }
+            $addrFilter = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $rule -ErrorAction SilentlyContinue
+            if ($addrFilter -and (@($addrFilter.LocalAddress) -notcontains "Any") -and (-not (Test-AddressListHasIp $addrFilter.LocalAddress $Addresses))) { continue }
+            # Covers TCP 22 and is not limited to another program or service
+            $port = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $rule -ErrorAction SilentlyContinue
+            if (-not (Test-PortFilterAllowsSsh $port)) { continue }
+            $app = Get-NetFirewallApplicationFilter -AssociatedNetFirewallRule $rule -ErrorAction SilentlyContinue
+            if ($app -and ($app.Program -ne "Any") -and ($app.Program -notlike "*\sshd.exe")) { continue }
+            $svc = Get-NetFirewallServiceFilter -AssociatedNetFirewallRule $rule -ErrorAction SilentlyContinue
+            if ($svc -and ($svc.Service -ne "Any") -and ($svc.Service -ne "sshd")) { continue }
+            return $rule.DisplayName
+        }
+    } catch { }
+    return $null
+}
+
 function Show-Summary {
     Write-Step "Verification"
     $ok = $true
@@ -495,11 +552,22 @@ function Show-Summary {
         Write-Warn "Firewall: rule '$SshFirewallRuleName' missing or disabled"; $ok = $false
     }
 
-    foreach ($p in Get-NetConnectionProfile) {
+    $profiles = @(Get-NetConnectionProfile -ErrorAction SilentlyContinue)
+    $addrs = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" })
+    $closedIndex = @{}
+    foreach ($p in $profiles) {
         if ((-not $AllowPublicNetwork) -and ($p.NetworkCategory -eq "Public")) {
-            Write-Warn "Network '$($p.InterfaceAlias)': Public -> SSH is closed on this network (default)."
-            Write-Warn "  Trusted network or VM: run again with -SetPrivateNetwork (or -AllowPublicNetwork)."
-            $ok = $false
+            $ifAddrs = @($addrs | Where-Object { [int]$_.InterfaceIndex -eq [int]$p.InterfaceIndex } | ForEach-Object { $_.IPAddress })
+            $via = Find-InterfaceAllowRule $p.InterfaceAlias $ifAddrs
+            if ($via) {
+                Write-Info "Network '$($p.InterfaceAlias)': Public, but firewall rule '$via' allows inbound on this interface"
+            } else {
+                Write-Warn "Network '$($p.InterfaceAlias)': Public -> SSH is closed on this network (default)."
+                Write-Warn "  Trusted network or VM: run again with -SetPrivateNetwork (or -AllowPublicNetwork)."
+                $closedIndex[[int]$p.InterfaceIndex] = $true
+                $ok = $false
+            }
         } else {
             Write-Info "Network '$($p.InterfaceAlias)': $($p.NetworkCategory)"
         }
@@ -516,9 +584,10 @@ function Show-Summary {
         }
     }
 
-    $ips =Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
-        Select-Object -ExpandProperty IPAddress
+    # Only addresses on connected networks; skips WSL/Hyper-V/Docker virtual adapters (vEthernet)
+    $profileIndex = @($profiles | ForEach-Object { [int]$_.InterfaceIndex })
+    $onNetworks = @($addrs | Where-Object { $profileIndex -contains [int]$_.InterfaceIndex })
+    if ($onNetworks.Count -gt 0) { $addrs = $onNetworks }
     $user = $env:USERNAME
 
     Write-Host ""
@@ -527,8 +596,10 @@ function Show-Summary {
     } else {
         Write-Host "Some checks failed (see [WARN] above). After fixing, try from another machine:" -ForegroundColor Yellow
     }
-    foreach ($ip in $ips) {
-        Write-Host "  ssh $user@$ip"
+    foreach ($a in $addrs) {
+        $note = $a.InterfaceAlias
+        if ($closedIndex.ContainsKey([int]$a.InterfaceIndex)) { $note += ", closed: Public network" }
+        Write-Host ("  ssh {0}@{1}    # {2}" -f $user, $a.IPAddress, $note)
     }
     Write-Host ""
     Write-Host "Notes:"

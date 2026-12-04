@@ -416,22 +416,38 @@ function Enable-RemoteDesktop {
         Write-Warn "Remote Desktop firewall rules not found. Check Windows Defender Firewall manually."
         return
     }
+    # Every run converges the rules to the requested scope, whatever an earlier run left behind
+    $changed = 0
     foreach ($r in $rules) {
         $mask = Get-ProfileMask $r.Profile
-        if ((-not $AllowPublicNetwork) -and ($mask -band $ProfilePublicBit)) {
+        if ($AllowPublicNetwork) {
+            if ($mask -ne $ProfileAllMask) {
+                Set-NetFirewallRule -Name $r.Name -Profile Any
+                $changed++
+            }
+        } elseif ($mask -band $ProfilePublicBit) {
             if ($mask -eq $ProfilePublicBit) {
                 # Public-only rule: keep it off unless -AllowPublicNetwork
                 if ($r.Enabled -eq "True") {
                     Disable-NetFirewallRule -Name $r.Name
                     Write-Info "'$($r.DisplayName)' (Public only) disabled"
+                    $changed++
                 }
                 continue
             }
             Set-NetFirewallRule -Name $r.Name -Profile $FirewallProfile
+            $changed++
         }
-        if ($r.Enabled -ne "True") { Enable-NetFirewallRule -Name $r.Name }
+        if ($r.Enabled -ne "True") {
+            Enable-NetFirewallRule -Name $r.Name
+            $changed++
+        }
     }
-    Write-Info "Remote Desktop firewall rules enabled ($FirewallProfile)"
+    if ($changed -gt 0) {
+        Write-Info "Remote Desktop firewall rules enabled ($FirewallProfile)"
+    } else {
+        Write-Info "Remote Desktop firewall rules already enabled ($FirewallProfile)"
+    }
 }
 
 ############################################
